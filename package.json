@@ -1,0 +1,17 @@
+{
+  "name": "shorefix-server",
+  "version": "1.0.0",
+  "description": "海岛岸线生态修复项目管理服务端",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "dev": "node app.js",
+    "init-db": "node src/db/init.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "better-sqlite3": "^11.3.0",
+    "cors": "^2.8.5",
+    "morgan": "^1.10.0"
+  }
+}
