@@ -40,23 +40,88 @@ router.get("/:id", (req, res) => {
   res.json({ code: 0, data: row });
 });
 
+function parseQuarter(quarterStr) {
+  const match = /^(\d{4})Q([1-4])$/.exec(quarterStr);
+  if (!match) return null;
+  return { year: parseInt(match[1], 10), quarter: parseInt(match[2], 10) };
+}
+
+function isNextQuarter(prev, curr) {
+  if (!prev || !curr) return false;
+  if (curr.year === prev.year) {
+    return curr.quarter === prev.quarter + 1;
+  }
+  if (curr.year === prev.year + 1) {
+    return curr.quarter === 1 && prev.quarter === 4;
+  }
+  return false;
+}
+
 function checkConsecutivePassed(projectId) {
-  const recent = db
+  const all = db
     .prepare(
       `
-    SELECT is_passed FROM monitorings
-    WHERE project_id = ? ORDER BY monitor_date DESC, id DESC LIMIT 2
+    SELECT quarter, is_passed, monitor_date FROM monitorings
+    WHERE project_id = ? ORDER BY monitor_date ASC, id ASC
   `,
     )
     .all(projectId);
-  if (
-    recent.length >= 2 &&
-    recent[0].is_passed === 1 &&
-    recent[1].is_passed === 1
-  ) {
-    return { stable: true, count: recent.length };
+
+  if (all.length < 2) {
+    return { stable: false, count: all.length, consecutive_count: 0 };
   }
-  return { stable: false, count: recent.length };
+
+  let maxConsecutive = 0;
+  let currentConsecutive = 0;
+  let lastPassedQuarter = null;
+
+  for (const record of all) {
+    const parsed = parseQuarter(record.quarter);
+    if (!parsed) continue;
+
+    if (record.is_passed === 1) {
+      if (lastPassedQuarter === null) {
+        currentConsecutive = 1;
+      } else if (isNextQuarter(lastPassedQuarter, parsed)) {
+        currentConsecutive += 1;
+      } else {
+        currentConsecutive = 1;
+      }
+      lastPassedQuarter = parsed;
+      if (currentConsecutive > maxConsecutive) {
+        maxConsecutive = currentConsecutive;
+      }
+    } else {
+      currentConsecutive = 0;
+      lastPassedQuarter = null;
+    }
+  }
+
+  const recentPassed = [];
+  for (let i = all.length - 1; i >= 0; i--) {
+    if (all[i].is_passed === 1) {
+      recentPassed.unshift(all[i]);
+      if (recentPassed.length >= 2) break;
+    } else {
+      break;
+    }
+  }
+
+  let tailStable = false;
+  if (recentPassed.length >= 2) {
+    const q1 = parseQuarter(recentPassed[0].quarter);
+    const q2 = parseQuarter(recentPassed[1].quarter);
+    if (q1 && q2 && isNextQuarter(q1, q2)) {
+      tailStable = true;
+    }
+  }
+
+  return {
+    stable: tailStable,
+    count: all.length,
+    consecutive_count: maxConsecutive,
+    latest_quarters: recentPassed.map((r) => r.quarter),
+  };
 }
 
 router.get("/project/:projectId/status", (req, res) => {
@@ -124,12 +189,10 @@ router.post("/", (req, res) => {
     .get(project_id);
   if (!project) return res.status(404).json({ code: 1, msg: "工程不存在" });
   if (project.status !== "已完工") {
-    return res
-      .status(400)
-      .json({
-        code: 1,
-        msg: `工程状态为「${project.status}」，仅已完工工程可录入监测数据`,
-      });
+    return res.status(400).json({
+      code: 1,
+      msg: `工程状态为「${project.status}」，仅已完工工程可录入监测数据`,
+    });
   }
 
   let passed = is_passed;
@@ -235,3 +298,6 @@ router.delete("/:id", (req, res) => {
 module.exports = router;
 module.exports.MIN_BEACH_WIDTH = MIN_BEACH_WIDTH;
 module.exports.MIN_WAVE_SCORE = MIN_WAVE_SCORE;
+module.exports.parseQuarter = parseQuarter;
+module.exports.isNextQuarter = isNextQuarter;
+module.exports.checkConsecutivePassed = checkConsecutivePassed;

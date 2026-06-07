@@ -157,12 +157,10 @@ router.post("/:id/stages/:stageOrder/start", (req, res) => {
     .get(projectId, stageOrder);
   if (!stage) return res.status(404).json({ code: 1, msg: "阶段不存在" });
   if (stage.status === "进行中" || stage.status === "已验收通过") {
-    return res
-      .status(400)
-      .json({
-        code: 1,
-        msg: `当前阶段状态为「${stage.status}」，无需重复开工`,
-      });
+    return res.status(400).json({
+      code: 1,
+      msg: `当前阶段状态为「${stage.status}」，无需重复开工`,
+    });
   }
   if (stage.status === "验收不通过") {
     return res
@@ -171,16 +169,18 @@ router.post("/:id/stages/:stageOrder/start", (req, res) => {
   }
 
   if (stageOrder > 1) {
-    const prevStage = db
+    const prevStages = db
       .prepare(
-        "SELECT * FROM project_stages WHERE project_id = ? AND stage_order = ?",
+        "SELECT * FROM project_stages WHERE project_id = ? AND stage_order < ? ORDER BY stage_order",
       )
-      .get(projectId, stageOrder - 1);
-    if (prevStage && prevStage.status !== "已验收通过") {
-      return res.status(400).json({
-        code: 1,
-        msg: `前一阶段「${prevStage.stage_name}」状态为「${prevStage.status}」，未验收通过，不允许开工当前阶段`,
-      });
+      .all(projectId, stageOrder);
+    for (const ps of prevStages) {
+      if (ps.status !== "已验收通过") {
+        return res.status(400).json({
+          code: 1,
+          msg: `前置阶段「${ps.stage_name}」状态为「${ps.status}」，未验收通过，不允许开工当前阶段`,
+        });
+      }
     }
   }
 
@@ -217,6 +217,22 @@ router.post("/:id/stages/:stageOrder/inspect", (req, res) => {
     return res
       .status(400)
       .json({ code: 1, msg: `当前阶段状态为「${stage.status}」，不能验收` });
+  }
+
+  if (stageOrder > 1 && result === "通过") {
+    const prevStages = db
+      .prepare(
+        "SELECT * FROM project_stages WHERE project_id = ? AND stage_order < ? ORDER BY stage_order",
+      )
+      .all(projectId, stageOrder);
+    for (const ps of prevStages) {
+      if (ps.status !== "已验收通过") {
+        return res.status(400).json({
+          code: 1,
+          msg: `前置阶段「${ps.stage_name}」状态为「${ps.status}」，未验收通过，当前阶段不能验收通过`,
+        });
+      }
+    }
   }
 
   const newStatus = result === "通过" ? "已验收通过" : "验收不通过";

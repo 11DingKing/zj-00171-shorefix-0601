@@ -1,5 +1,6 @@
 const express = require("express");
 const db = require("../db");
+const { checkConsecutivePassed } = require("./monitorings");
 const router = express.Router();
 
 router.get("/overview", (req, res) => {
@@ -137,14 +138,7 @@ router.get("/pass-rate", (req, res) => {
     .all();
 
   const details = finishedProjects.map((p) => {
-    const recent = db
-      .prepare(
-        `
-      SELECT is_passed FROM monitorings
-      WHERE project_id = ? ORDER BY monitor_date DESC, id DESC LIMIT 2
-    `,
-      )
-      .all(p.id);
+    const stableInfo = checkConsecutivePassed(p.id);
     const total = db
       .prepare("SELECT COUNT(*) AS cnt FROM monitorings WHERE project_id = ?")
       .get(p.id).cnt;
@@ -153,10 +147,6 @@ router.get("/pass-rate", (req, res) => {
         "SELECT COUNT(*) AS cnt FROM monitorings WHERE project_id = ? AND is_passed = 1",
       )
       .get(p.id).cnt;
-    const isStable =
-      recent.length >= 2 &&
-      recent[0].is_passed === 1 &&
-      recent[1].is_passed === 1;
     const shoreline = db
       .prepare("SELECT name FROM shorelines WHERE id = ?")
       .get(p.shoreline_id);
@@ -168,8 +158,10 @@ router.get("/pass-rate", (req, res) => {
       passed_count: passed,
       single_pass_rate:
         total > 0 ? Number(((passed / total) * 100).toFixed(2)) : 0,
-      is_stable: isStable,
-      monitoring_count: recent.length,
+      is_stable: stableInfo.stable,
+      consecutive_count: stableInfo.consecutive_count,
+      latest_quarters: stableInfo.latest_quarters,
+      monitoring_count: stableInfo.count,
     };
   });
 
@@ -195,7 +187,7 @@ router.get("/pass-rate", (req, res) => {
       stable_rate: stableRate,
       average_single_pass_rate: avgSinglePassRate,
       pass_standard: "滩面宽度≥25m 且 抵御风浪评分≥70分",
-      stable_standard: "连续两期监测达标",
+      stable_standard: "连续两期（季度不间断）监测达标",
       details,
     },
   });
