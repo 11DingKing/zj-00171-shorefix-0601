@@ -51,7 +51,12 @@ router.get("/overview", (req, res) => {
       `
     SELECT COALESCE(SUM(s.damage_length), 0) AS total
     FROM shorelines s
-    INNER JOIN projects p ON p.shoreline_id = s.id AND p.source = 'post_disaster'
+    WHERE EXISTS (
+      SELECT 1 FROM projects p
+      WHERE p.shoreline_id = s.id
+        AND p.source = 'post_disaster'
+        AND p.status = '已完工'
+    )
   `,
     )
     .get().total;
@@ -79,7 +84,11 @@ router.get("/overview", (req, res) => {
       `
     SELECT COALESCE(SUM(s.damage_length),0) AS total
     FROM shorelines s
-    INNER JOIN projects p ON p.shoreline_id = s.id AND p.status = '已完工'
+    WHERE EXISTS (
+      SELECT 1 FROM projects p
+      WHERE p.shoreline_id = s.id
+        AND p.status = '已完工'
+    )
   `,
     )
     .get().total;
@@ -117,14 +126,19 @@ router.get("/shoreline-repair-length", (req, res) => {
     SELECT s.id, s.name, s.damage_type, s.damage_length, s.assessment_level,
       COUNT(p.id) AS project_count,
       SUM(CASE WHEN p.status = '已完工' THEN 1 ELSE 0 END) AS finished_project_count,
-      COALESCE(SUM(CASE WHEN p.status = '已完工' THEN s.damage_length ELSE 0 END), 0) AS repaired_length,
+      MAX(CASE WHEN p.status = '已完工' THEN s.damage_length ELSE 0 END) AS repaired_length,
       (SELECT COUNT(*) FROM post_disaster_assessments WHERE shoreline_id = s.id) AS post_disaster_assessment_count,
       (SELECT COUNT(*) FROM projects WHERE shoreline_id = s.id AND source = 'post_disaster') AS post_disaster_project_count,
       COALESCE((SELECT SUM(p2.design_sand_volume - p2.original_design_sand_volume)
         FROM projects p2 WHERE p2.shoreline_id = s.id AND p2.design_sand_volume > p2.original_design_sand_volume), 0) AS post_disaster_append_volume,
-      COALESCE((SELECT SUM(s2.damage_length) FROM shorelines s2
-        INNER JOIN projects p3 ON p3.shoreline_id = s2.id AND p3.source = 'post_disaster'
-        WHERE s2.id = s.id), 0) AS post_disaster_repaired_length
+      COALESCE((SELECT s2.damage_length FROM shorelines s2
+        WHERE s2.id = s.id
+          AND EXISTS (
+            SELECT 1 FROM projects p3
+            WHERE p3.shoreline_id = s2.id
+              AND p3.source = 'post_disaster'
+              AND p3.status = '已完工'
+          )), 0) AS post_disaster_repaired_length
     FROM shorelines s
     LEFT JOIN projects p ON p.shoreline_id = s.id
     GROUP BY s.id
@@ -249,7 +263,13 @@ router.get("/sand-volume", (req, res) => {
 
 router.get("/pass-rate", (req, res) => {
   const finishedProjects = db
-    .prepare("SELECT * FROM projects WHERE status = '已完工'")
+    .prepare(
+      `
+      SELECT p.* FROM projects p
+      WHERE p.status = '已完工'
+        AND EXISTS (SELECT 1 FROM monitorings m WHERE m.project_id = p.id)
+    `,
+    )
     .all();
 
   const details = finishedProjects.map((p) => {
@@ -313,74 +333,87 @@ router.get("/stage-blocking", (req, res) => {
     .prepare("SELECT * FROM projects WHERE status = '进行中'")
     .all();
 
-  const details = ongoingProjects.map((p) => {
-    const stages = db
-      .prepare(
-        "SELECT * FROM project_stages WHERE project_id = ? ORDER BY stage_order",
-      )
-      .all(p.id);
-    const shoreline = db
-      .prepare(
-        "SELECT name, damage_type, assessment_level FROM shorelines WHERE id = ?",
-      )
-      .get(p.shoreline_id);
+  const details = ongoingProjects
+    .map((p) => {
+      const stages = db
+        .prepare(
+          "SELECT * FROM project_stages WHERE project_id = ? ORDER BY stage_order",
+        )
+        .all(p.id);
+      const shoreline = db
+        .prepare(
+          "SELECT name, damage_type, assessment_level FROM shorelines WHERE id = ?",
+        )
+        .get(p.shoreline_id);
 
-    let currentStage = null;
-    let blockingStage = null;
-    let blockingReason = null;
+      const allPassed = stages.every((s) => s.status === "已验收通过");
+      if (allPassed) return null;
 
-    for (let i = 0; i < stages.length; i++) {
-      if (stages[i].status === "进行中") {
-        currentStage = stages[i];
-        break;
-      }
-      if (stages[i].status === "验收不通过") {
-        blockingStage = stages[i];
-        blockingReason = "验收不通过，待整改";
-        break;
-      }
-      if (stages[i].status === "未开始") {
-        currentStage = null;
-        if (i > 0) {
-          const prev = stages[i - 1];
-          if (prev.status !== "已验收通过") {
-            blockingStage = prev;
-            blockingReason = `前一阶段「${prev.stage_name}」状态为「${prev.status}」`;
-          }
+      let currentStage = null;
+      let blockingStage = null;
+      let blockingReason = null;
+
+      const activeStages = stages.filter(
+        (s) => s.status !== "未开始" && s.status !== "已验收通过",
+      );
+
+      if (activeStages.length > 0) {
+        activeStages.sort((a, b) => b.stage_order - a.stage_order);
+        const latestActive = activeStages[0];
+        if (latestActive.status === "进行中") {
+          currentStage = latestActive;
+        } else if (latestActive.status === "验收不通过") {
+          blockingStage = latestActive;
+          blockingReason = "验收不通过，待整改";
         }
-        break;
+      } else {
+        const passedStages = stages.filter((s) => s.status === "已验收通过");
+        if (passedStages.length > 0) {
+          passedStages.sort((a, b) => b.stage_order - a.stage_order);
+          const lastPassed = passedStages[0];
+          if (lastPassed.stage_order < 4) {
+            const nextStage = stages.find(
+              (s) => s.stage_order === lastPassed.stage_order + 1,
+            );
+            if (nextStage && nextStage.status !== "已验收通过") {
+              blockingReason = `前序阶段已完成，待进入「${nextStage.stage_name}」`;
+            }
+          }
+        } else {
+          blockingReason = "工程尚未开工，所有阶段未开始";
+        }
       }
-    }
 
-    return {
-      project_id: p.id,
-      project_name: p.name,
-      project_type: p.project_type,
-      shoreline_name: shoreline ? shoreline.name : null,
-      damage_type: shoreline ? shoreline.damage_type : null,
-      assessment_level: shoreline ? shoreline.assessment_level : null,
-      current_stage: currentStage
-        ? {
-            order: currentStage.stage_order,
-            name: currentStage.stage_name,
-            status: currentStage.status,
-          }
-        : null,
-      blocking_stage: blockingStage
-        ? {
-            order: blockingStage.stage_order,
-            name: blockingStage.stage_name,
-            status: blockingStage.status,
-          }
-        : null,
-      blocking_reason: blockingReason,
-      all_stages: stages.map((s) => ({
-        order: s.stage_order,
-        name: s.stage_name,
-        status: s.status,
-      })),
-    };
-  });
+      return {
+        project_id: p.id,
+        project_name: p.name,
+        project_type: p.project_type,
+        shoreline_name: shoreline ? shoreline.name : null,
+        damage_type: shoreline ? shoreline.damage_type : null,
+        assessment_level: shoreline ? shoreline.assessment_level : null,
+        current_stage: currentStage
+          ? {
+              order: currentStage.stage_order,
+              name: currentStage.stage_name,
+              status: currentStage.status,
+            }
+          : null,
+        blocking_stage: blockingStage
+          ? {
+              order: blockingStage.stage_order,
+              name: blockingStage.stage_name,
+              status: blockingStage.status,
+            }
+          : null,
+        blocking_reason: blockingReason,
+        all_stages: stages.map((s) => ({
+          order: s.stage_order,
+          name: s.stage_name,
+          status: s.status,
+        })),
+      };
+    })
+    .filter((d) => d !== null);
 
   const stageCounter = {};
   const blockCounter = {};
@@ -397,7 +430,7 @@ router.get("/stage-blocking", (req, res) => {
   res.json({
     code: 0,
     data: {
-      total_ongoing_projects: ongoingProjects.length,
+      total_ongoing_projects: details.length,
       in_stage_count: stageCounter,
       blocking_stage_count: blockCounter,
       details,
@@ -416,7 +449,11 @@ router.get("/dashboard", (req, res) => {
       (SELECT COUNT(*) FROM projects WHERE status = '进行中') AS ongoing_count,
       (SELECT COALESCE(SUM(damage_length),0) FROM shorelines) AS total_damage_length,
       (SELECT COALESCE(SUM(s.damage_length),0) FROM shorelines s
-        INNER JOIN projects p ON p.shoreline_id = s.id AND p.status = '已完工') AS total_repaired_length,
+        WHERE EXISTS (
+          SELECT 1 FROM projects p
+          WHERE p.shoreline_id = s.id
+            AND p.status = '已完工'
+        )) AS total_repaired_length,
       (SELECT COALESCE(SUM(volume),0) FROM sand_batches) AS total_sand_volume,
       (SELECT COUNT(*) FROM storm_events) AS storm_event_count,
       (SELECT COUNT(*) FROM post_disaster_assessments) AS post_disaster_assessment_count,
