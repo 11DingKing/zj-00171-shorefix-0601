@@ -10,6 +10,7 @@ const projectsRouter = require("./src/routes/projects");
 const sandBatchesRouter = require("./src/routes/sandBatches");
 const monitoringsRouter = require("./src/routes/monitorings");
 const statsRouter = require("./src/routes/stats");
+const postDisasterRouter = require("./src/routes/postDisaster");
 
 const dbPath = path.join(__dirname, "shorefix.db");
 if (!fs.existsSync(dbPath)) {
@@ -28,12 +29,13 @@ app.get("/", (req, res) => {
   res.json({
     code: 0,
     msg: "海岛岸线生态修复项目管理服务端运行正常",
-    version: "1.0.0",
+    version: "1.1.0",
     docs: {
       shorelines: "/api/shorelines - 岸线档案管理",
       projects: "/api/projects - 修复工程管理",
       sand_batches: "/api/sand-batches - 补砂批次记录",
       monitorings: "/api/monitorings - 季度监测记录",
+      post_disaster: "/api/post-disaster - 灾后复评与过境事件",
       stats: "/api/stats - 统计分析",
       dashboard: "/api/stats/dashboard - 概览面板",
     },
@@ -44,6 +46,7 @@ app.use("/api/shorelines", shorelinesRouter);
 app.use("/api/projects", projectsRouter);
 app.use("/api/sand-batches", sandBatchesRouter);
 app.use("/api/monitorings", monitoringsRouter);
+app.use("/api/post-disaster", postDisasterRouter);
 app.use("/api/stats", statsRouter);
 
 app.use((err, req, res, next) => {
@@ -77,11 +80,38 @@ app.listen(PORT, () => {
   );
   console.log("    GET  /api/monitorings               - 监测记录列表");
   console.log("    POST /api/monitorings               - 新增季度监测");
+  console.log("  ---- 灾后复评 ----");
+  console.log(
+    "    GET  /api/post-disaster/storm-events          - 过境事件列表",
+  );
+  console.log(
+    "    POST /api/post-disaster/storm-events          - 登记过境事件(含受影响岸段)",
+  );
+  console.log(
+    "    GET  /api/post-disaster/storm-events/:id      - 过境事件详情",
+  );
+  console.log(
+    "    POST /api/post-disaster/storm-events/:id/shorelines - 更新受影响岸段",
+  );
+  console.log(
+    "    GET  /api/post-disaster/assessments           - 灾后复评列表",
+  );
+  console.log(
+    "    POST /api/post-disaster/assessments           - 提交灾后复评",
+  );
+  console.log(
+    "    POST /api/post-disaster/assessments/:id/add-project   - 追加专项修复工程",
+  );
+  console.log(
+    "    POST /api/post-disaster/assessments/:id/append-volume - 给在建工程追加设计方量",
+  );
+  console.log("  ---- 统计 ----");
   console.log("    GET  /api/stats/overview            - 总体概览");
   console.log("    GET  /api/stats/shoreline-repair-length - 各岸段修复长度");
   console.log("    GET  /api/stats/sand-volume         - 补砂方量统计");
   console.log("    GET  /api/stats/pass-rate           - 成效达标率");
   console.log("    GET  /api/stats/stage-blocking      - 施工卡点统计");
+  console.log("    GET  /api/stats/post-disaster       - 灾后复评专项统计");
   console.log("    GET  /api/stats/dashboard           - 仪表盘数据");
   console.log("========================================");
   console.log("");

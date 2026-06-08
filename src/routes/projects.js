@@ -19,12 +19,13 @@ function createStagesForProject(projectId) {
 }
 
 router.get("/", (req, res) => {
-  const { status, project_type, shoreline_id } = req.query;
+  const { status, project_type, shoreline_id, source } = req.query;
   let sql = `
     SELECT p.*, s.name AS shoreline_name, s.damage_type, s.damage_length,
       (SELECT stage_name FROM project_stages WHERE project_id = p.id AND status = '进行中' ORDER BY stage_order LIMIT 1) AS current_stage_name,
       (SELECT stage_order FROM project_stages WHERE project_id = p.id AND status = '进行中' ORDER BY stage_order LIMIT 1) AS current_stage_order,
-      (SELECT MAX(stage_order) FROM project_stages WHERE project_id = p.id AND status = '已验收通过') AS last_passed_stage
+      (SELECT MAX(stage_order) FROM project_stages WHERE project_id = p.id AND status = '已验收通过') AS last_passed_stage,
+      (p.design_sand_volume - p.original_design_sand_volume) AS append_sand_volume
     FROM projects p
     LEFT JOIN shorelines s ON p.shoreline_id = s.id
     WHERE 1=1
@@ -42,6 +43,10 @@ router.get("/", (req, res) => {
     sql += " AND p.shoreline_id = ?";
     params.push(shoreline_id);
   }
+  if (source) {
+    sql += " AND p.source = ?";
+    params.push(source);
+  }
   sql += " ORDER BY p.id DESC";
   const rows = db.prepare(sql).all(...params);
   res.json({ code: 0, data: rows });
@@ -51,7 +56,8 @@ router.get("/:id", (req, res) => {
   const project = db
     .prepare(
       `
-    SELECT p.*, s.name AS shoreline_name, s.damage_type, s.damage_length, s.assessment_level
+    SELECT p.*, s.name AS shoreline_name, s.damage_type, s.damage_length, s.assessment_level,
+      (p.design_sand_volume - p.original_design_sand_volume) AS append_sand_volume
     FROM projects p LEFT JOIN shorelines s ON p.shoreline_id = s.id WHERE p.id = ?
   `,
     )
@@ -73,6 +79,19 @@ router.get("/:id", (req, res) => {
     )
     .all(req.params.id);
   const totalSand = sandBatches.reduce((sum, b) => sum + b.volume, 0);
+  let relatedAssessment = null;
+  if (project.post_disaster_assessment_id) {
+    relatedAssessment = db
+      .prepare(
+        `
+      SELECT pda.*, se.event_type, se.event_name, se.event_date
+      FROM post_disaster_assessments pda
+      LEFT JOIN storm_events se ON pda.storm_event_id = se.id
+      WHERE pda.id = ?
+    `,
+      )
+      .get(project.post_disaster_assessment_id);
+  }
   res.json({
     code: 0,
     data: {
@@ -82,6 +101,7 @@ router.get("/:id", (req, res) => {
       total_sand_volume: totalSand,
       remaining_sand_volume: project.design_sand_volume - totalSand,
       monitorings,
+      post_disaster_assessment: relatedAssessment,
     },
   });
 });
@@ -102,14 +122,15 @@ router.post("/", (req, res) => {
   if (!shoreline)
     return res.status(404).json({ code: 1, msg: "岸线档案不存在" });
 
+  const vol = design_sand_volume || 0;
   const info = db
     .prepare(
       `
-    INSERT INTO projects (shoreline_id, project_type, name, design_sand_volume)
-    VALUES (?, ?, ?, ?)
+    INSERT INTO projects (shoreline_id, project_type, name, design_sand_volume, original_design_sand_volume, source)
+    VALUES (?, ?, ?, ?, ?, 'normal')
   `,
     )
-    .run(shoreline_id, project_type, name, design_sand_volume || 0);
+    .run(shoreline_id, project_type, name, vol, vol);
 
   createStagesForProject(info.lastInsertRowid);
   res.json({ code: 0, data: { id: info.lastInsertRowid } });

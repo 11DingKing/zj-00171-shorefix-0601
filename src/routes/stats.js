@@ -25,6 +25,37 @@ router.get("/overview", (req, res) => {
     )
     .get().total;
 
+  const stormEventCount = db
+    .prepare("SELECT COUNT(*) AS cnt FROM storm_events")
+    .get().cnt;
+  const assessmentCount = db
+    .prepare("SELECT COUNT(*) AS cnt FROM post_disaster_assessments")
+    .get().cnt;
+  const worseAssessmentCount = db
+    .prepare(
+      "SELECT COUNT(*) AS cnt FROM post_disaster_assessments WHERE is_worse = 1",
+    )
+    .get().cnt;
+  const postDisasterProjectCount = db
+    .prepare(
+      "SELECT COUNT(*) AS cnt FROM projects WHERE source = 'post_disaster'",
+    )
+    .get().cnt;
+  const totalAppendVolume = db
+    .prepare(
+      "SELECT COALESCE(SUM(design_sand_volume - original_design_sand_volume), 0) AS total FROM projects WHERE design_sand_volume > original_design_sand_volume",
+    )
+    .get().total;
+  const postDisasterRepairedLength = db
+    .prepare(
+      `
+    SELECT COALESCE(SUM(s.damage_length), 0) AS total
+    FROM shorelines s
+    INNER JOIN projects p ON p.shoreline_id = s.id AND p.source = 'post_disaster'
+  `,
+    )
+    .get().total;
+
   const shorelines = db
     .prepare(
       `
@@ -32,7 +63,11 @@ router.get("/overview", (req, res) => {
       (SELECT COUNT(*) FROM projects WHERE shoreline_id = s.id) AS project_count,
       (SELECT COALESCE(SUM(p.design_sand_volume),0) FROM projects p WHERE p.shoreline_id = s.id) AS design_sand_volume,
       (SELECT COALESCE(SUM(b.volume),0) FROM sand_batches b
-        LEFT JOIN projects p ON b.project_id = p.id WHERE p.shoreline_id = s.id) AS actual_sand_volume
+        LEFT JOIN projects p ON b.project_id = p.id WHERE p.shoreline_id = s.id) AS actual_sand_volume,
+      (SELECT COUNT(*) FROM post_disaster_assessments WHERE shoreline_id = s.id) AS post_disaster_assessment_count,
+      (SELECT COALESCE(SUM(p.design_sand_volume - p.original_design_sand_volume), 0)
+        FROM projects p WHERE p.shoreline_id = s.id AND p.design_sand_volume > p.original_design_sand_volume) AS post_disaster_append_volume,
+      (SELECT COUNT(*) FROM projects p WHERE p.shoreline_id = s.id AND p.source = 'post_disaster') AS post_disaster_project_count
     FROM shorelines s
     ORDER BY s.id
   `,
@@ -64,6 +99,12 @@ router.get("/overview", (req, res) => {
       total_repaired_length: repairedLength,
       total_design_sand_volume: totalDesignVolume,
       total_actual_sand_volume: totalSandVolume,
+      total_storm_events: stormEventCount,
+      total_post_disaster_assessments: assessmentCount,
+      total_worse_assessments: worseAssessmentCount,
+      total_post_disaster_projects: postDisasterProjectCount,
+      total_post_disaster_append_volume: totalAppendVolume,
+      total_post_disaster_repaired_length: postDisasterRepairedLength,
       shoreline_details: shorelines,
     },
   });
@@ -76,7 +117,14 @@ router.get("/shoreline-repair-length", (req, res) => {
     SELECT s.id, s.name, s.damage_type, s.damage_length, s.assessment_level,
       COUNT(p.id) AS project_count,
       SUM(CASE WHEN p.status = '已完工' THEN 1 ELSE 0 END) AS finished_project_count,
-      COALESCE(SUM(CASE WHEN p.status = '已完工' THEN s.damage_length ELSE 0 END), 0) AS repaired_length
+      COALESCE(SUM(CASE WHEN p.status = '已完工' THEN s.damage_length ELSE 0 END), 0) AS repaired_length,
+      (SELECT COUNT(*) FROM post_disaster_assessments WHERE shoreline_id = s.id) AS post_disaster_assessment_count,
+      (SELECT COUNT(*) FROM projects WHERE shoreline_id = s.id AND source = 'post_disaster') AS post_disaster_project_count,
+      COALESCE((SELECT SUM(p2.design_sand_volume - p2.original_design_sand_volume)
+        FROM projects p2 WHERE p2.shoreline_id = s.id AND p2.design_sand_volume > p2.original_design_sand_volume), 0) AS post_disaster_append_volume,
+      COALESCE((SELECT SUM(s2.damage_length) FROM shorelines s2
+        INNER JOIN projects p3 ON p3.shoreline_id = s2.id AND p3.source = 'post_disaster'
+        WHERE s2.id = s.id), 0) AS post_disaster_repaired_length
     FROM shorelines s
     LEFT JOIN projects p ON p.shoreline_id = s.id
     GROUP BY s.id
@@ -85,6 +133,73 @@ router.get("/shoreline-repair-length", (req, res) => {
     )
     .all();
   res.json({ code: 0, data: rows });
+});
+
+router.get("/post-disaster", (req, res) => {
+  const stormEvents = db
+    .prepare("SELECT * FROM storm_events ORDER BY event_date DESC")
+    .all();
+  const byEventType = db
+    .prepare(
+      `
+    SELECT event_type, COUNT(*) AS cnt
+    FROM storm_events GROUP BY event_type
+  `,
+    )
+    .all();
+  const assessmentSummary = db
+    .prepare(
+      `
+    SELECT
+      COUNT(*) AS total_assessments,
+      SUM(CASE WHEN is_worse = 1 THEN 1 ELSE 0 END) AS worse_count,
+      SUM(CASE WHEN is_worse = 0 THEN 1 ELSE 0 END) AS not_worse_count
+    FROM post_disaster_assessments
+  `,
+    )
+    .get();
+  const byShoreline = db
+    .prepare(
+      `
+    SELECT s.id, s.name,
+      (SELECT COUNT(*) FROM post_disaster_assessments WHERE shoreline_id = s.id) AS assessment_count,
+      (SELECT COUNT(*) FROM post_disaster_assessments WHERE shoreline_id = s.id AND is_worse = 1) AS worse_count,
+      (SELECT COUNT(*) FROM projects WHERE shoreline_id = s.id AND source = 'post_disaster') AS post_disaster_project_count,
+      COALESCE((SELECT SUM(p.design_sand_volume) FROM projects p WHERE p.shoreline_id = s.id AND p.source = 'post_disaster'), 0) AS post_disaster_project_volume,
+      COALESCE((SELECT SUM(p.design_sand_volume - p.original_design_sand_volume)
+        FROM projects p WHERE p.shoreline_id = s.id AND p.design_sand_volume > p.original_design_sand_volume), 0) AS append_volume
+    FROM shorelines s
+    GROUP BY s.id
+    ORDER BY assessment_count DESC
+  `,
+    )
+    .all();
+  const postDisasterProjects = db
+    .prepare(
+      `
+    SELECT p.*, s.name AS shoreline_name,
+      se.event_name, se.event_type, se.event_date,
+      pda.new_assessment_level
+    FROM projects p
+    LEFT JOIN shorelines s ON p.shoreline_id = s.id
+    LEFT JOIN post_disaster_assessments pda ON p.post_disaster_assessment_id = pda.id
+    LEFT JOIN storm_events se ON pda.storm_event_id = se.id
+    WHERE p.source = 'post_disaster' OR p.design_sand_volume > p.original_design_sand_volume
+    ORDER BY p.id DESC
+  `,
+    )
+    .all();
+
+  res.json({
+    code: 0,
+    data: {
+      storm_events: stormEvents,
+      by_event_type: byEventType,
+      assessment_summary: assessmentSummary,
+      by_shoreline: byShoreline,
+      post_disaster_projects: postDisasterProjects,
+    },
+  });
 });
 
 router.get("/sand-volume", (req, res) => {
@@ -302,7 +417,13 @@ router.get("/dashboard", (req, res) => {
       (SELECT COALESCE(SUM(damage_length),0) FROM shorelines) AS total_damage_length,
       (SELECT COALESCE(SUM(s.damage_length),0) FROM shorelines s
         INNER JOIN projects p ON p.shoreline_id = s.id AND p.status = '已完工') AS total_repaired_length,
-      (SELECT COALESCE(SUM(volume),0) FROM sand_batches) AS total_sand_volume
+      (SELECT COALESCE(SUM(volume),0) FROM sand_batches) AS total_sand_volume,
+      (SELECT COUNT(*) FROM storm_events) AS storm_event_count,
+      (SELECT COUNT(*) FROM post_disaster_assessments) AS post_disaster_assessment_count,
+      (SELECT COUNT(*) FROM post_disaster_assessments WHERE is_worse = 1) AS worse_assessment_count,
+      (SELECT COUNT(*) FROM projects WHERE source = 'post_disaster') AS post_disaster_project_count,
+      (SELECT COALESCE(SUM(design_sand_volume - original_design_sand_volume), 0)
+        FROM projects WHERE design_sand_volume > original_design_sand_volume) AS total_append_volume
   `,
     )
     .get();
